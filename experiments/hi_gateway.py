@@ -37,8 +37,9 @@ SETTINGS_FILE = Path("/runner-settings.json")
 PERSISTENCE_FAILURE = b"capture persistence failed request_id="
 # The lines the gateway writes at every start: its candidate accounts, behind an
 # exit that answers no CONNECT the egress check that read no IP, and the
-# retention sweep's counts; and, at the first start on a new database, the
-# import of the inventory into the accounts table.
+# retention sweep's counts; at the first start on a new database, the import of
+# the inventory into the accounts table; and the line of each session issued or
+# revoked without a failure.
 KNOWN_LINE = re.compile(
   r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} "
   r"(?:accounts: imported \d+ from the inventory directory; the accounts table"
@@ -47,7 +48,11 @@ KNOWN_LINE = re.compile(
   r"|egress: check failed alias=(?P<alias>[^,]+), not paused:"
   r" exit IP not read: .*"
   r"|retention: deleted traffic=\d+ quota_history=\d+ binding_history=\d+"
-  r" sessions=\d+ vacuum=(?:true|false))$"
+  r" sessions=\d+ vacuum=(?:true|false)"
+  r"|session issue source=(?:[0-9a-f.:]+|local) result=ok elapsed_ms=\d+"
+  r" queue_ms=\d+ session=[A-Z2-7]{8}"
+  r"|session revoke source=(?:[0-9a-f.:]+|local) result=ok elapsed_ms=\d+"
+  r" queue_ms=\d+)$"
 )
 OK_EMPTY = (
   b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
