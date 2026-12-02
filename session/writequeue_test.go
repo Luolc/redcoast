@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -29,16 +30,23 @@ func holding(store *Store) bool {
 	return store.writes.held
 }
 
-// waitQueued waits until n writers wait in store's write queue.
-func waitQueued(t *testing.T, store *Store, n int) {
+// waitFor waits up to 5 s for done to report true, and fails the test with what
+// otherwise.
+func waitFor(t *testing.T, what string, done func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
-	for queued(store) != n {
+	for !done() {
 		if time.Now().After(deadline) {
-			t.Fatalf("%d writers queued, want %d", queued(store), n)
+			t.Fatal(what)
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// waitQueued waits until n writers wait in store's write queue.
+func waitQueued(t *testing.T, store *Store, n int) {
+	t.Helper()
+	waitFor(t, fmt.Sprintf("%d writers never queued", n), func() bool { return queued(store) == n })
 }
 
 // TestWriteQueueOrder checks that writers get their turn in the order they queued, and
@@ -47,6 +55,8 @@ func waitQueued(t *testing.T, store *Store, n int) {
 func TestWriteQueueOrder(t *testing.T) {
 	store, _ := open(t, newClock())
 	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release) // before the store closes, which waits for the holder
 	holder := make(chan error, 1)
 	go func() {
 		holder <- store.transact(context.Background(), func(*sql.Tx) error {
@@ -54,9 +64,7 @@ func TestWriteQueueOrder(t *testing.T) {
 			return nil
 		})
 	}()
-	for !holding(store) {
-		time.Sleep(time.Millisecond)
-	}
+	waitFor(t, "the first writer never got its turn", func() bool { return holding(store) })
 
 	const writers, canceled = 8, 3
 	var mu sync.Mutex
@@ -84,7 +92,7 @@ func TestWriteQueueOrder(t *testing.T) {
 	}
 	waitQueued(t, store, writers-1)
 
-	close(gate)
+	release()
 	if err := <-holder; err != nil {
 		t.Fatal(err)
 	}
@@ -194,6 +202,8 @@ func TestIssueCanceledIssuesNothing(t *testing.T) {
 func TestReadOnlyTransactionsSkipTheQueue(t *testing.T) {
 	store, _ := open(t, newClock())
 	gate, inside := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release) // before the store closes, which waits for the holder
 	holder := make(chan error, 1)
 	go func() {
 		holder <- store.transact(context.Background(), func(tx *sql.Tx) error {
@@ -214,7 +224,7 @@ func TestReadOnlyTransactionsSkipTheQueue(t *testing.T) {
 	if err := store.Available(ctx, accounts); err != nil {
 		t.Fatalf("Available while a writer holds the lock: %v", err)
 	}
-	close(gate)
+	release()
 	if err := <-holder; err != nil {
 		t.Fatal(err)
 	}
