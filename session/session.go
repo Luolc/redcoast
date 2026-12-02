@@ -294,10 +294,10 @@ func unpaused(ctx context.Context, tx *sql.Tx, candidates, setAside []string, no
 }
 
 // refuse returns ErrUnknownSession or ErrWrongSource when token cannot be used from
-// source, read outside any transaction: every transaction takes the write lock when it
-// begins, and a client without a valid credential must not hold it or wait for it. A
-// nil result is checked again inside the transaction, because the session may end in
-// between.
+// source, read outside any transaction: every write transaction waits for its turn
+// and takes the write lock, and a client without a valid credential must not hold it
+// or wait for it. A nil result is checked again inside the transaction, because the
+// session may end in between.
 func (s *Store) refuse(ctx context.Context, token, source string) error {
 	_, issuedTo, _, err := s.liveSession(ctx, s.db, token, s.now())
 	if err == nil && issuedTo != source {
@@ -427,7 +427,7 @@ func (s *Store) ExpireIdle(ctx context.Context) (int, error) {
 // order, a rate limit's pause must not replace the indefinite pause of a refused
 // token. Resume is the only way to end a pause early.
 func (s *Store) Pause(ctx context.Context, alias string, until time.Time, reason string) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.execWrite(ctx, `
 		INSERT INTO account_state (alias, paused_until, pause_reason, updated_at) VALUES (?, ?, ?, ?)
 		ON CONFLICT (alias) DO UPDATE SET
 			pause_reason = CASE WHEN paused_until IS NOT NULL AND paused_until > excluded.paused_until THEN pause_reason ELSE excluded.pause_reason END,
@@ -453,7 +453,7 @@ func (s *Store) PauseReason(ctx context.Context, alias string) (string, error) {
 
 // Resume clears the pause of account alias.
 func (s *Store) Resume(ctx context.Context, alias string) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE account_state SET paused_until = NULL, pause_reason = NULL, updated_at = ? WHERE alias = ?", s.now(), alias)
+	_, err := s.execWrite(ctx, "UPDATE account_state SET paused_until = NULL, pause_reason = NULL, updated_at = ? WHERE alias = ?", s.now(), alias)
 	if err != nil {
 		return fmt.Errorf("resume account: %v", err)
 	}
@@ -471,7 +471,7 @@ func (s *Store) EndPause(ctx context.Context, alias string, reasons ...string) (
 	for _, reason := range reasons {
 		args = append(args, reason)
 	}
-	res, err := s.db.ExecContext(ctx, query, args...)
+	res, err := s.execWrite(ctx, query, args...)
 	if err != nil {
 		return false, fmt.Errorf("end account pause: %v", err)
 	}
@@ -482,9 +482,16 @@ func (s *Store) EndPause(ctx context.Context, alias string, reasons ...string) (
 	return n > 0, nil
 }
 
-// transact runs fn in one write transaction (BEGIN IMMEDIATE) and commits when it
-// returns nil.
+// transact waits for the writer's turn, runs fn in one write transaction (BEGIN
+// IMMEDIATE) and commits when it returns nil. database/sql does not commit once ctx has
+// ended, so a caller that gave up never finds its change made after all, such as a
+// session issued to a client that is gone. fn must not call another write of the
+// store: that write would wait for the turn fn holds.
 func (s *Store) transact(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	if err := s.awaitWrite(ctx); err != nil {
+		return err
+	}
+	defer s.writes.release()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin transaction: %v", err)
@@ -492,6 +499,9 @@ func (s *Store) transact(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	if err := fn(tx); err != nil {
 		_ = tx.Rollback()
 		return err
+	}
+	if s.beforeCommit != nil {
+		s.beforeCommit()
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit transaction: %v", err)

@@ -278,6 +278,7 @@ func (f *forwardProxy) authenticate(r *http.Request) (*account, session.Binding,
 	case errors.Is(err, errBindingQueue):
 		return nil, session.Binding{}, "limited"
 	case err != nil:
+		log.Printf("bind failed result=store_failed kind=connect: %v", err)
 		return nil, session.Binding{}, "store_failed"
 	}
 	if a == nil {

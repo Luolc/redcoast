@@ -258,6 +258,7 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case err != nil:
 		row.Result = "store_failed"
+		log.Printf("bind failed result=store_failed kind=inference: %v", err)
 		http.Error(down, "session store unavailable", http.StatusServiceUnavailable)
 		return
 	}

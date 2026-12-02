@@ -184,8 +184,13 @@ type Config struct {
 
 // Store is the open SQLite file. Its methods are safe for concurrent use.
 type Store struct {
-	db  *sql.DB
-	cfg Config
+	db     *sql.DB
+	cfg    Config
+	writes writeQueue // every write waits here for its turn before it reaches SQLite
+
+	// beforeCommit is called inside every transaction of transact before it commits;
+	// set only by tests.
+	beforeCommit func()
 
 	mu            sync.Mutex
 	lastRetention RetentionRun
@@ -204,8 +209,10 @@ func Open(ctx context.Context, path string, cfg Config) (*Store, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	// Every transaction takes the write lock when it begins, so concurrent requests
-	// serialize on it instead of failing with SQLITE_BUSY after reading.
+	// Every write transaction takes the write lock when it begins, so that it cannot
+	// fail with SQLITE_BUSY after reading. The writes of this process already take
+	// turns in s.writes; the busy timeout covers the lock held by another process,
+	// such as the other gateway process during a handoff or an operator's command.
 	query := url.Values{}
 	query.Set("_txlock", "immediate")
 	query.Set("_busy_timeout", "10000")
@@ -243,6 +250,10 @@ func (s *Store) Close() error {
 
 // migrate brings the file to schemaVersion.
 func (s *Store) migrate(ctx context.Context) error {
+	if err := s.awaitWrite(ctx); err != nil {
+		return fmt.Errorf("session store migration: %v", err)
+	}
+	defer s.writes.release()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("session store migration: %v", err)
