@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -125,7 +126,13 @@ func SourceOf(remoteAddr string) string {
 
 // issue answers POST /sessions. Over TCP the request carries a machine credential and
 // the session belongs to that machine; over the unix socket the body names the machine.
+// Every request leaves one log line (see logRequest).
 func (srv *Server) issue(w http.ResponseWriter, r *http.Request) {
+	ctx, wait := withWriteWait(r.Context())
+	start := time.Now()
+	result, sessionID := "ok", ""
+	var failure error
+	defer func() { logRequest(r, "issue", sessionID, result, failure, start, wait) }()
 	if srv.issuing != nil {
 		srv.issuing()
 	}
@@ -134,6 +141,7 @@ func (srv *Server) issue(w http.ResponseWriter, r *http.Request) {
 	decoder.DisallowUnknownFields()
 	credential, networked := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if err := decoder.Decode(&request); err != nil || (!networked && request.ClientMachine == "") {
+		result = "bad_request"
 		http.Error(w, "body must be a JSON object with client_machine", http.StatusBadRequest)
 		return
 	}
@@ -144,24 +152,26 @@ func (srv *Server) issue(w http.ResponseWriter, r *http.Request) {
 	// between, and the first request then gets the same refusal.
 	var err error
 	if networked {
-		_, err = srv.store.AuthenticateMachine(r.Context(), credential)
+		_, err = srv.store.AuthenticateMachine(ctx, credential)
 	}
 	if err == nil {
 		var setAside []string
 		if srv.SetAside != nil {
 			setAside = srv.SetAside()
 		}
-		err = srv.store.Available(r.Context(), srv.candidates(), setAside...)
+		err = srv.store.Available(ctx, srv.candidates(), setAside...)
 	}
 	var issued Issued
 	if err == nil {
 		if networked {
-			issued, err = srv.store.IssueForMachine(r.Context(), credential, sourceOf(r), request.LaunchMeta)
+			issued, err = srv.store.IssueForMachine(ctx, credential, sourceOf(r), request.LaunchMeta)
 		} else {
-			issued, err = srv.store.Issue(r.Context(), request.ClientMachine, sourceOf(r), request.LaunchMeta)
+			issued, err = srv.store.Issue(ctx, request.ClientMachine, sourceOf(r), request.LaunchMeta)
 		}
 	}
+	failure = err
 	if status, body := refusal(err); body != nil {
+		result = body.Code
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(body)
@@ -169,39 +179,80 @@ func (srv *Server) issue(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case errors.Is(err, ErrLaunchMeta):
+		result = "bad_request"
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	case err != nil:
+		result = storeFailure(r)
 		http.Error(w, "session store unavailable", http.StatusInternalServerError)
 		return
 	}
+	sessionID = issued.ID
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	if err := json.NewEncoder(w).Encode(Grant{SessionID: issued.ID, Token: issued.Token, Entrypoints: srv.entrypoints}); err != nil {
 		// The client did not receive the credential; the session stays issued but
 		// unused and the idle expiry ends it.
+		result, failure = "not_delivered", err
 		return
 	}
 }
 
-// revoke answers DELETE /sessions/current.
+// revoke answers DELETE /sessions/current. Every request leaves one log line (see
+// logRequest).
 func (srv *Server) revoke(w http.ResponseWriter, r *http.Request) {
+	ctx, wait := withWriteWait(r.Context())
+	start := time.Now()
+	result := "ok"
+	var failure error
+	defer func() { logRequest(r, "revoke", "", result, failure, start, wait) }()
 	token, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !found {
+		result = "no_credential"
 		http.Error(w, "session credential required", http.StatusUnauthorized)
 		return
 	}
-	err := srv.store.RevokeFrom(r.Context(), token, sourceOf(r), "client")
+	err := srv.store.RevokeFrom(ctx, token, sourceOf(r), "client")
+	failure = err
 	switch {
 	case errors.Is(err, ErrUnknownSession):
+		result = "unknown_session"
 		http.Error(w, "unknown session", http.StatusUnauthorized)
 	case errors.Is(err, ErrWrongSource):
+		result = "wrong_source"
 		http.Error(w, "session used from another address", http.StatusUnauthorized)
 	case err != nil:
+		result = storeFailure(r)
 		http.Error(w, "session store unavailable", http.StatusInternalServerError)
 	default:
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+// storeFailure is the logged result of a request the store failed: canceled when the
+// client gave up first, which is what a request that waited too long looks like.
+func storeFailure(r *http.Request) string {
+	if r.Context().Err() != nil {
+		return "canceled"
+	}
+	return "store_failed"
+}
+
+// logRequest writes the one log line of a session request: the result, the elapsed
+// time and how much of it its writes waited for their turn, the error when there is
+// one, and for an issued session the first characters of its ID. The credentials,
+// their hashes and the request body are never logged; the errors of the store name
+// neither.
+func logRequest(r *http.Request, op, sessionID, result string, err error, start time.Time, wait *writeWait) {
+	line := fmt.Sprintf("session %s source=%s result=%s elapsed_ms=%d queue_ms=%d", op, sourceOf(r), result,
+		time.Since(start).Milliseconds(), wait.total().Milliseconds())
+	if sessionID != "" {
+		line += " session=" + sessionID[:min(len(sessionID), shortID)]
+	}
+	if err != nil {
+		line += ": " + err.Error()
+	}
+	log.Print(line)
 }
 
 // shutdownGrace is how long ServeUnix waits for requests in progress after ctx is
