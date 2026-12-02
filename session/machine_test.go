@@ -91,9 +91,10 @@ func TestMachines(t *testing.T) {
 		t.Fatalf("bind after a wrong-source attempt: %v", err)
 	}
 
-	// A slot held by a session that went idle is freed when the machine asks again: at
-	// the limit of 3, advancing past the idle expiry lets a fourth through and ends the
-	// idle one; without advancing (control arm) the limit holds.
+	// A slot held by a session that went idle is free when the machine asks again: at
+	// the limit of 3, advancing past the idle expiry lets a fourth through; without
+	// advancing (control arm) the limit holds. The issue only counts the idle sessions
+	// out; ExpireIdle ends them, client-b's idle one too.
 	if _, err := store.IssueForMachine(ctx, credA, "10.0.0.5", nil); !errors.As(err, &limit) {
 		t.Fatalf("at the limit before the idle expiry: %v", err)
 	}
@@ -102,8 +103,14 @@ func TestMachines(t *testing.T) {
 	if err != nil {
 		t.Fatalf("after the idle expiry: %v", err)
 	}
+	if got := count(t, store, "SELECT COUNT(*) FROM sessions WHERE ended_at IS NOT NULL"); got != 0 {
+		t.Fatalf("the issue ended %d sessions, want none", got)
+	}
+	if ended, err := store.ExpireIdle(ctx); err != nil || ended != 4 {
+		t.Fatalf("ExpireIdle = %d, %v, want client-a's 3 idle sessions and client-b's 1", ended, err)
+	}
 	if _, err := store.BindFrom(ctx, first.Token, "10.0.0.5", accounts); !errors.Is(err, ErrUnknownSession) {
-		t.Fatalf("idle session after the machine's next request: %v", err)
+		t.Fatalf("idle session after the idle expiry: %v", err)
 	}
 	var idle int
 	if err := store.db.QueryRow("SELECT COUNT(*) FROM sessions WHERE client_machine = 'client-a' AND end_reason = 'idle'").Scan(&idle); err != nil || idle != 3 {

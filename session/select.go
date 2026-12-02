@@ -196,10 +196,12 @@ func choose(ctx context.Context, tx *sql.Tx, id string, standings map[string]sta
 }
 
 // activeSessions counts, by account, the sessions other than id that sent a request
-// within the active window.
+// within the active window. CROSS JOIN makes SQLite start from the sessions, which the
+// index of live sessions by last request narrows to the window, and look up each one's
+// binding; starting from the bindings would read one row per session ever bound.
 func activeSessions(ctx context.Context, tx *sql.Tx, id string, now int64) (map[string]int, error) {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT b.alias, COUNT(*) FROM bindings b JOIN sessions s ON s.id = b.session_id
+		SELECT b.alias, COUNT(*) FROM sessions s CROSS JOIN bindings b ON b.session_id = s.id
 		WHERE s.ended_at IS NULL AND s.last_seen_at >= ? AND s.id != ? GROUP BY b.alias`, now-activeWindow.Milliseconds(), id)
 	if err != nil {
 		return nil, fmt.Errorf("count active sessions: %v", err)

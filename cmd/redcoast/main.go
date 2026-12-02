@@ -184,6 +184,7 @@ func main() {
 			return sessions.ServeTCPListener(ctx, l.sessionTCP)
 		},
 		afterOldProcess(upg, func(ctx context.Context) error { return store.RunRetention(ctx, cfg.retention) }),
+		afterOldProcess(upg, func(ctx context.Context) error { return store.RunIdleExpiry(ctx, session.IdleExpiryInterval) }),
 	}
 	if backups != nil {
 		servers = append(servers, afterOldProcess(upg, backups.Run))

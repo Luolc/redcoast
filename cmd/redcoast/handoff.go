@@ -92,7 +92,7 @@ func listenAndNotify(upg *tableflip.Upgrader, cfg config) (listeners, error) {
 }
 
 // afterOldProcess runs run once the old process of a handoff has exited, so that the
-// two never run backups or retention on the store at once.
+// two never run backups, retention or the idle expiry on the store at once.
 func afterOldProcess(upg *tableflip.Upgrader, run func(context.Context) error) func(context.Context) error {
 	return func(ctx context.Context) error {
 		if upg.WaitForParent(ctx) != nil {

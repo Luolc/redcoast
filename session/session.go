@@ -387,38 +387,36 @@ func (s *Store) RevokeFrom(ctx context.Context, token, source, reason string) er
 }
 
 // ExpireIdle ends every session with no request for the idle expiry and returns how
-// many it ended. Bind does the same for the one session it evaluates; this covers
-// sessions nobody uses any more.
+// many it ended. Bind does the same for the one session it evaluates and
+// IssueForMachine leaves such sessions out of a machine's count; this ends the sessions
+// nobody uses any more. It ends them in batches of pruneBatch, one transaction each.
 func (s *Store) ExpireIdle(ctx context.Context) (int, error) {
-	var ended int
-	err := s.transact(ctx, func(tx *sql.Tx) error {
+	return s.inBatches(ctx, func(tx *sql.Tx) (int64, error) {
 		now := s.now()
 		rows, err := tx.QueryContext(ctx,
-			"SELECT id FROM sessions WHERE ended_at IS NULL AND COALESCE(last_seen_at, created_at) + ? <= ?", s.cfg.IdleExpiry.Milliseconds(), now)
+			"SELECT id FROM sessions WHERE ended_at IS NULL AND COALESCE(last_seen_at, created_at) + ? <= ? LIMIT ?", s.cfg.IdleExpiry.Milliseconds(), now, pruneBatch)
 		if err != nil {
-			return fmt.Errorf("find idle sessions: %v", err)
+			return 0, fmt.Errorf("find idle sessions: %v", err)
 		}
 		var ids []string
 		for rows.Next() {
 			var id string
 			if err := rows.Scan(&id); err != nil {
 				_ = rows.Close()
-				return fmt.Errorf("find idle sessions: %v", err)
+				return 0, fmt.Errorf("find idle sessions: %v", err)
 			}
 			ids = append(ids, id)
 		}
 		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-			return fmt.Errorf("find idle sessions: %v", err)
+			return 0, fmt.Errorf("find idle sessions: %v", err)
 		}
 		for _, id := range ids {
 			if err := end(ctx, tx, id, now, "idle"); err != nil {
-				return err
+				return 0, err
 			}
 		}
-		ended = len(ids)
-		return nil
+		return int64(len(ids)), nil
 	})
-	return ended, err
 }
 
 // Pause stops account alias from receiving bindings until until; sessions bound to it
