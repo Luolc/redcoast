@@ -56,9 +56,6 @@ const descendantGrace = 2 * time.Second
 // reapWait bounds the wait for killed descendants to disappear.
 const reapWait = 2 * time.Second
 
-// revokeTimeout bounds the revocation after the client exits.
-const revokeTimeout = 5 * time.Second
-
 // launcher is one run's configuration.
 type launcher struct {
 	socket     string
@@ -76,6 +73,9 @@ type launcher struct {
 	home       string
 	args       []string
 	launched   func(int) // called with the client's PID once it runs; tests use it
+	// issuing and revoking are how the session is asked for and revoked; zero for the
+	// session client's defaults. Tests shorten them.
+	issuing, revoking session.Retry
 }
 
 // client is what the launcher does differently for each program it starts.
@@ -162,7 +162,12 @@ func (l *launcher) run(ctx context.Context) int {
 		}
 		return exitLauncherFailure
 	}
-	client := &session.Client{Socket: l.socket, Address: l.address, Credential: l.credential}
+	client := &session.Client{
+		Socket: l.socket, Address: l.address, Credential: l.credential, Issuing: l.issuing, Revoking: l.revoking,
+		Retrying: func(err error, wait time.Duration) {
+			l.report("redcoast-client: %v; trying again in %s\n", err, wait.Round(100*time.Millisecond))
+		},
+	}
 	grant, err := client.Issue(ctx, l.machine, l.launchMeta(ctx))
 	var refused *session.Refusal
 	switch {
@@ -175,9 +180,7 @@ func (l *launcher) run(ctx context.Context) int {
 		return exitLauncherFailure
 	}
 	status := l.start(ctx, grant)
-	revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeTimeout)
-	defer cancel()
-	if err := client.Revoke(revokeCtx, grant.Token); err != nil {
+	if err := client.Revoke(context.WithoutCancel(ctx), grant.Token); err != nil {
 		// The gateway ends the session itself after the idle expiry.
 		l.report("redcoast-client: session %s not revoked: %v\n", grant.SessionID, err)
 	}
