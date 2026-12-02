@@ -88,7 +88,7 @@ func (s *Store) RevokeMachine(ctx context.Context, name string) (int, error) {
 		if n, _ := result.RowsAffected(); n == 0 {
 			return ErrNoSuchMachine
 		}
-		ids, err := machineSessions(ctx, tx, name, "")
+		ids, err := machineSessions(ctx, tx, name)
 		if err != nil {
 			return err
 		}
@@ -103,10 +103,9 @@ func (s *Store) RevokeMachine(ctx context.Context, name string) (int, error) {
 	return ended, err
 }
 
-// machineSessions returns the IDs of the machine's live sessions, narrowed by an extra
-// SQL condition (with its arguments) when given.
-func machineSessions(ctx context.Context, tx *sql.Tx, name, condition string, args ...any) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, "SELECT id FROM sessions WHERE client_machine = ? AND ended_at IS NULL "+condition, append([]any{name}, args...)...)
+// machineSessions returns the IDs of the machine's live sessions.
+func machineSessions(ctx context.Context, tx *sql.Tx, name string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT id FROM sessions WHERE client_machine = ? AND ended_at IS NULL", name)
 	if err != nil {
 		return nil, fmt.Errorf("machine sessions: %v", err)
 	}
@@ -189,9 +188,9 @@ func (s *Store) AuthenticateMachine(ctx context.Context, credential string) (str
 // IssueForMachine authenticates credential against the registered machines and, when
 // the machine is under its session limit, issues a session for it from source. The
 // credential is hashed and compared; it is stored nowhere and appears in no error.
-// Sessions of the machine that have had no request for the idle expiry are ended
-// first, so a launcher that died without revoking does not hold a slot for good. The
-// expiry, the count and the insert are one write transaction, so concurrent requests
+// Sessions of the machine that have had no request for the idle expiry do not count,
+// so a launcher that died without revoking does not hold a slot for good; RunIdleExpiry
+// ends them. The count and the insert are one write transaction, so concurrent requests
 // cannot pass the limit together.
 func (s *Store) IssueForMachine(ctx context.Context, credential, source string, launchMeta json.RawMessage) (Issued, error) {
 	if credential == "" || len(credential) > 256 {
@@ -209,18 +208,9 @@ func (s *Store) IssueForMachine(ctx context.Context, credential, source string, 
 		case err != nil:
 			return fmt.Errorf("look up machine: %v", err)
 		}
-		now := s.now()
-		idle, err := machineSessions(ctx, tx, name, "AND COALESCE(last_seen_at, created_at) + ? <= ?", s.cfg.IdleExpiry.Milliseconds(), now)
-		if err != nil {
-			return err
-		}
-		for _, id := range idle {
-			if err := end(ctx, tx, id, now, "idle"); err != nil {
-				return err
-			}
-		}
 		var live int
-		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE client_machine = ? AND ended_at IS NULL", name).Scan(&live); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE client_machine = ? AND ended_at IS NULL AND COALESCE(last_seen_at, created_at) > ?",
+			name, s.now()-s.cfg.IdleExpiry.Milliseconds()).Scan(&live); err != nil {
 			return fmt.Errorf("count machine sessions: %v", err)
 		}
 		if live >= maxSessions {

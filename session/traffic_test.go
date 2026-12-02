@@ -56,8 +56,12 @@ func TestRecordTraffic(t *testing.T) {
 	}
 }
 
+// undoV15 turns a version-15 file back into a version-14 one, but for user_version. Every
+// list below that turns a file back to an older version starts with it.
+var undoV15 = []string{"DROP INDEX sessions_live_machine", "DROP INDEX sessions_live_seen"}
+
 // undoV11 turns a version-11 file back into a version-10 one, but for user_version.
-var undoV11 = []string{"DROP TABLE account_setup"}
+var undoV11 = append(slices.Clone(undoV15), "DROP TABLE account_setup")
 
 // undoV10 turns a version-11 file back into a version-9 one, but for user_version.
 var undoV10 = append(slices.Clone(undoV11), "DROP TABLE account_audit", "ALTER TABLE accounts DROP COLUMN token_ok", "ALTER TABLE accounts DROP COLUMN egress_ok", "ALTER TABLE accounts DROP COLUMN probe_ok", "ALTER TABLE accounts DROP COLUMN verified_at")
