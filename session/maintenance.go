@@ -196,7 +196,7 @@ func (s *Store) VacuumIfSparse(ctx context.Context) (bool, error) {
 	if free*4 < pages {
 		return false, nil
 	}
-	if _, err := s.db.ExecContext(ctx, "VACUUM"); err != nil {
+	if _, err := s.execWrite(ctx, "VACUUM"); err != nil {
 		return false, fmt.Errorf("session store vacuum: %v", err)
 	}
 	return true, nil

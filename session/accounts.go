@@ -206,6 +206,10 @@ func migrateToV9(ctx context.Context, tx *sql.Tx) error {
 // writes nothing and reports false: the table, not the inventory, is the source.
 // Nothing is written when a row is refused.
 func (s *Store) ImportAccounts(ctx context.Context, rows []AccountRow) (bool, error) {
+	if err := s.awaitWrite(ctx); err != nil {
+		return false, fmt.Errorf("import accounts: %v", err)
+	}
+	defer s.writes.release()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, fmt.Errorf("import accounts: %v", err)

@@ -129,7 +129,7 @@ func (s *Store) SetMachineLimit(ctx context.Context, name string, maxSessions in
 	if maxSessions < 1 {
 		return errors.New("the session limit must be at least 1")
 	}
-	result, err := s.db.ExecContext(ctx, "UPDATE machines SET max_sessions = ? WHERE name = ?", maxSessions, name)
+	result, err := s.execWrite(ctx, "UPDATE machines SET max_sessions = ? WHERE name = ?", maxSessions, name)
 	if err != nil {
 		return fmt.Errorf("set machine limit: %v", err)
 	}

@@ -176,6 +176,32 @@ def test_unknown_stderr_flags_known_shapes_with_a_foreign_alias():
   assert hi_gateway.unknown_stderr(foreign, ["example-a"]) is True
 
 
+SESSIONS = (
+  b"2000/01/01 00:00:40 session issue source=172.18.0.3 result=ok"
+  b" elapsed_ms=12 queue_ms=0 session=ABCDEFG2\n"
+  b"2000/01/01 00:00:41 session revoke source=local result=ok elapsed_ms=3"
+  b" queue_ms=0\n"
+)
+
+
+def test_unknown_stderr_passes_the_lines_of_sessions_issued_and_revoked():
+  assert hi_gateway.unknown_stderr(KNOWN + SESSIONS, ["example-a"]) is False
+
+
+def test_unknown_stderr_flags_session_lines_of_a_failure():
+  for line in (
+    b"2000/01/01 00:00:42 session issue source=local result=store_failed"
+    b" elapsed_ms=10 queue_ms=10: wait for the write queue: context canceled\n",
+    b"2000/01/01 00:00:42 session revoke source=local result=unknown_session"
+    b" elapsed_ms=1 queue_ms=0: unknown session\n",
+    b"2000/01/01 00:00:42 session issue source=local result=ok elapsed_ms=1"
+    b" queue_ms=0 session=ABCDEFG2: not delivered\n",
+    b"2000/01/01 00:00:42 bind failed result=store_failed kind=inference:"
+    b" look up session: sql: database is closed\n",
+  ):
+    assert hi_gateway.unknown_stderr(KNOWN + line, ["example-a"]) is True
+
+
 def test_stderr_flag_accepts_known_lines_and_rejects_persistence_failures():
   assert hi_gateway.stderr_flag(KNOWN, ["example-a"]) is False
   failed = (

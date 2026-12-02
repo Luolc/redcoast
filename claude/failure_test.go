@@ -3,8 +3,10 @@ package claude
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"io"
 	"log"
@@ -465,5 +467,52 @@ func TestClosedConnectionIsReset(t *testing.T) {
 	phases.connected.Store(true)
 	if got := failureOf(t.Context(), err, &phases, false); got != "reset" {
 		t.Fatalf("after a connection: %q, want reset", got)
+	}
+}
+
+// TestStoreFailureIsLogged checks that a binding the store fails is answered 503 and
+// leaves one log line with the store's error, on the inference entrypoint and on the
+// forward proxy, and that the log holds neither the session credential nor its hash.
+func TestStoreFailureIsLogged(t *testing.T) {
+	h := newHarness(t, "sample-test")
+	target, err := url.Parse("http://127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := h.router(target, accountTransport{})
+	forward := newForwardProxy(h.store, h.accounts, nil)
+	if err := h.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	logged := captureLog(t)
+
+	inference := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader("{}"))
+	inference.Header.Set("Authorization", "Bearer "+h.token)
+	inference.RemoteAddr = "127.0.0.1:40000"
+	recorder := httptest.NewRecorder()
+	rt.ServeHTTP(recorder, inference)
+	if recorder.Code != http.StatusServiceUnavailable || !strings.Contains(recorder.Body.String(), "session store unavailable") {
+		t.Fatalf("inference: %d %s", recorder.Code, recorder.Body)
+	}
+	tunnel := httptest.NewRequestWithContext(t.Context(), http.MethodConnect, "api.example.test:443", nil)
+	tunnel.Header.Set("Proxy-Authorization", proxyAuthorization(h.token))
+	tunnel.RemoteAddr = "127.0.0.1:40001"
+	recorder = httptest.NewRecorder()
+	forward.ServeHTTP(recorder, tunnel)
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("CONNECT: %d %s", recorder.Code, recorder.Body)
+	}
+
+	lines := logged.lines("bind failed")
+	if len(lines) != 2 ||
+		!strings.Contains(lines[0], "bind failed result=store_failed kind=inference: look up session: sql: database is closed") ||
+		!strings.Contains(lines[1], "bind failed result=store_failed kind=connect: look up session: sql: database is closed") {
+		t.Fatalf("log lines: %q", lines)
+	}
+	sum := sha256.Sum256([]byte(h.token))
+	for _, secret := range []string{h.token, hex.EncodeToString(sum[:])} {
+		if all := strings.Join(logged.lines(""), ""); strings.Contains(all, secret) {
+			t.Fatalf("a session credential or its hash is in the log: %q", all)
+		}
 	}
 }

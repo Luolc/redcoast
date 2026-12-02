@@ -51,7 +51,7 @@ func (s *Store) RecordTraffic(ctx context.Context, t Traffic) error {
 			tokens[i] = sql.NullInt64{Int64: count, Valid: true}
 		}
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.execWrite(ctx, `
 		INSERT INTO traffic (ts, session_id, alias, kind, host, port, bytes_up, bytes_down, duration_ms, result, status, claude_session_id, claude_agent_id, route, request,
 			model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, failure)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
