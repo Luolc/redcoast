@@ -300,3 +300,107 @@ func TestSessionRequestLog(t *testing.T) {
 		t.Errorf("issued session without its short ID: %q", lines[0])
 	}
 }
+
+// TestSessionRequestLogWaits checks what the log line of a session request says about
+// its wait in the write queue and about a store failure: a request that waited for a
+// held queue logs at least that wait, one whose client gave up while it waited logs
+// canceled with its wait, and one the store failed logs store_failed with the error.
+func TestSessionRequestLogWaits(t *testing.T) {
+	const held = 150 * time.Millisecond
+	store, _ := open(t, newClock())
+	var logged bytes.Buffer
+	var logMu sync.Mutex
+	previous := log.Writer()
+	log.SetOutput(writerFunc(func(p []byte) (int, error) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		return logged.Write(p)
+	}))
+	t.Cleanup(func() { log.SetOutput(previous) })
+	lastLine := func() string {
+		logMu.Lock()
+		defer logMu.Unlock()
+		lines := strings.Split(strings.TrimSpace(logged.String()), "\n")
+		return lines[len(lines)-1]
+	}
+	handler := NewServer(store, Entrypoints{ReverseProxy: "http://127.0.0.1:8789", ForwardProxy: "127.0.0.1:8791"}, func() []string { return accounts }).Handler()
+	queueMillis := func(line string) time.Duration {
+		t.Helper()
+		var ms int64
+		field := line[strings.Index(line, " queue_ms=")+1:]
+		if _, err := fmt.Sscanf(field, "queue_ms=%d", &ms); err != nil {
+			t.Fatalf("no queue_ms in %q: %v", line, err)
+		}
+		return time.Duration(ms) * time.Millisecond
+	}
+	// issueBehind holds the queue, sends an issue request that waits behind it, and
+	// after held either cancels the request or lets the queue go; it returns the
+	// request's status.
+	issueBehind := func(cancelRequest bool) int {
+		t.Helper()
+		gate := make(chan struct{})
+		release := sync.OnceFunc(func() { close(gate) })
+		defer release()
+		holder := make(chan error, 1)
+		go func() {
+			holder <- store.transact(context.Background(), func(*sql.Tx) error {
+				<-gate
+				return nil
+			})
+		}()
+		waitFor(t, "the holder never got its turn", func() bool { return holding(store) })
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/sessions", strings.NewReader(`{"client_machine":"machine-a"}`))
+		rec := httptest.NewRecorder()
+		served := make(chan struct{})
+		go func() {
+			defer close(served)
+			handler.ServeHTTP(rec, req)
+		}()
+		waitQueued(t, store, 1)
+		time.Sleep(held)
+		if cancelRequest {
+			cancel()
+			<-served
+			release()
+		} else {
+			release()
+			<-served
+		}
+		if err := <-holder; err != nil {
+			t.Fatal(err)
+		}
+		return rec.Code
+	}
+
+	if status := issueBehind(false); status != http.StatusCreated {
+		t.Fatalf("issue behind a held queue: %d", status)
+	}
+	if line := lastLine(); !strings.Contains(line, "session issue source=192.0.2.1 result=ok ") || queueMillis(line) < held {
+		t.Fatalf("issue behind a held queue: %q, want result=ok and queue_ms of at least %v", line, held)
+	}
+	if status := issueBehind(true); status != http.StatusInternalServerError {
+		t.Fatalf("issue canceled in the queue: %d", status)
+	}
+	if line := lastLine(); !strings.Contains(line, "session issue source=192.0.2.1 result=canceled ") || !strings.HasSuffix(line, ": wait for the write queue: context canceled") || queueMillis(line) < held {
+		t.Fatalf("issue canceled in the queue: %q, want result=canceled with its error and queue_ms of at least %v", line, held)
+	}
+
+	if err := store.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/sessions", strings.NewReader(`{"client_machine":"machine-a"}`)))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("issue with the store closed: %d", rec.Code)
+	}
+	if line := lastLine(); !strings.Contains(line, "session issue source=192.0.2.1 result=store_failed ") || !strings.HasSuffix(line, "sql: database is closed") {
+		t.Fatalf("issue with the store closed: %q, want result=store_failed with the store's error", line)
+	}
+}
+
+// writerFunc is an io.Writer made of a function.
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
