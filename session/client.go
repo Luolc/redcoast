@@ -33,10 +33,9 @@ type Client struct {
 
 // Retry is how the client attempts one call: at most Attempts tries, each bounded by
 // Timeout, retried only after a connection error, a timeout or a 5xx answer that is
-// not a *Refusal. Before
-// the nth retry it waits a random time in [Backoff·2^(n-1), Backoff·2^n), so that
-// launchers that failed together do not retry together and each wait is longer than
-// the one before.
+// not a *Refusal. Before the nth retry it waits a random time in
+// [Backoff·2^(n-1), Backoff·2^n), so that launchers that failed together do not retry
+// together and each wait is longer than the one before.
 type Retry struct {
 	Attempts int
 	Timeout  time.Duration
