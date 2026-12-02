@@ -305,3 +305,20 @@ func TestRevokeRetry(t *testing.T) {
 		})
 	}
 }
+
+// TestRetryDefaults pins how Issue and Revoke are attempted when the caller sets
+// nothing, and that a field left zero takes the default's value.
+func TestRetryDefaults(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		got, want Retry
+	}{
+		{"issue", (&Client{}).Issuing.or(issueRetry), Retry{Attempts: 3, Timeout: 30 * time.Second, Backoff: time.Second}},
+		{"revoke", (&Client{}).Revoking.or(revokeRetry), Retry{Attempts: 2, Timeout: 15 * time.Second, Backoff: time.Second}},
+		{"issue_attempts_only", Retry{Attempts: 1}.or(issueRetry), Retry{Attempts: 1, Timeout: 30 * time.Second, Backoff: time.Second}},
+	} {
+		if test.got != test.want {
+			t.Errorf("%s: %+v, want %+v", test.name, test.got, test.want)
+		}
+	}
+}

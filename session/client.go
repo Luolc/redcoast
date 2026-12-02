@@ -23,8 +23,8 @@ type Client struct {
 	Socket     string // path of the unix socket Server.ServeUnix listens on
 	Address    string // host:port Server.ServeTCP listens on, or https://host:port when it serves TLS
 	Credential string // the machine credential sent with every request over Address
-	Issuing    Retry  // how Issue is attempted; the zero value means issueRetry
-	Revoking   Retry  // how Revoke is attempted; the zero value means revokeRetry
+	Issuing    Retry  // how Issue is attempted; a zero field takes issueRetry's value
+	Revoking   Retry  // how Revoke is attempted; a zero field takes revokeRetry's value
 	// Retrying, when set, is called before each retry with the error of the attempt
 	// that failed and the wait before the next one.
 	Retrying func(err error, wait time.Duration)
@@ -50,10 +50,16 @@ var (
 	revokeRetry = Retry{Attempts: 2, Timeout: 15 * time.Second, Backoff: time.Second}
 )
 
-// or returns r, or def when r is the zero value.
+// or returns r with each zero field taken from def.
 func (r Retry) or(def Retry) Retry {
-	if r == (Retry{}) {
-		return def
+	if r.Attempts == 0 {
+		r.Attempts = def.Attempts
+	}
+	if r.Timeout == 0 {
+		r.Timeout = def.Timeout
+	}
+	if r.Backoff == 0 {
+		r.Backoff = def.Backoff
 	}
 	return r
 }

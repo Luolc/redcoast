@@ -603,6 +603,73 @@ func TestSessionRetries(t *testing.T) {
 	}
 }
 
+// TestSignalDuringSessionCalls checks that a signal the launcher receives while it asks
+// for the session or revokes it ends that call at once: during the session request the
+// launcher starts no claude, prints no no-session line and exits 128 plus the signal
+// number; during the revocation it reports the session not revoked and exits with
+// claude's status.
+func TestSignalDuringSessionCalls(t *testing.T) {
+	grant := `{"session_id":"s1","token":"rcs_synthetic-session-token","reverse_proxy":"http://127.0.0.1:8789","forward_proxy":"127.0.0.1:8791"}`
+	for _, test := range []struct {
+		name       string
+		hangIssue  bool
+		status     int
+		wantStderr func(string) bool
+	}{
+		{"during_issue", true, 128 + int(syscall.SIGTERM), func(stderr string) bool {
+			return stderr == "redcoast-client: terminated received before claude started\n"
+		}},
+		{"during_revoke", false, 0, func(stderr string) bool {
+			return strings.HasPrefix(stderr, "redcoast-client: session s1 not revoked: session socket unavailable: ")
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, l, signals, out := launch(t, false, "exit0")
+			// Each attempt would take a minute: only the signal can end the call in time.
+			l.issuing = session.Retry{Attempts: 3, Timeout: time.Minute, Backoff: time.Millisecond}
+			l.revoking = session.Retry{Attempts: 2, Timeout: time.Minute, Backoff: time.Millisecond}
+			listener, err := net.Listen("unix", environment(l.environ)["REDCOAST_CLIENT_SOCKET"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var requests atomic.Int32
+			hung := make(chan struct{}, 1)
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.Method == http.MethodPost && !test.hangIssue {
+					w.WriteHeader(http.StatusCreated)
+					_, _ = io.WriteString(w, grant)
+					return
+				}
+				_, _ = io.Copy(io.Discard, r.Body)
+				hung <- struct{}{}
+				<-r.Context().Done()
+			}))
+			server.Listener = listener
+			server.Start()
+			t.Cleanup(server.Close)
+			result := make(chan int, 1)
+			go func() { result <- l.run(context.Background()) }()
+			<-hung
+			signals <- syscall.SIGTERM
+			select {
+			case status := <-result:
+				if stderr := stderrOf(t, l); status != test.status || !test.wantStderr(stderr) {
+					t.Fatalf("exit status %d, want %d; stderr %q", status, test.status, stderr)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the signal did not end the session call")
+			}
+			if got := requests.Load(); test.hangIssue && got != 1 || !test.hangIssue && got != 2 {
+				t.Fatalf("gateway got %d requests", got)
+			}
+			if _, err := os.Stat(out + ".env"); test.hangIssue != errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("claude started: %v, want %v", err == nil, !test.hangIssue)
+			}
+		})
+	}
+}
+
 // TestOrphanReapedWhileClaudeRuns checks that a process adopted from claude's tree is
 // reaped as soon as it dies, not when claude exits: a zombie keeps its process group
 // alive, and a program that kills a group and waits for it to vanish (a test stopping

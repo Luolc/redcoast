@@ -168,7 +168,15 @@ func (l *launcher) run(ctx context.Context) int {
 			l.report("redcoast-client: %v; trying again in %s\n", err, wait.Round(100*time.Millisecond))
 		},
 	}
-	grant, err := client.Issue(ctx, l.machine, l.launchMeta(ctx))
+	issueCtx, stopWatching := l.untilSignal(ctx)
+	grant, err := client.Issue(issueCtx, l.machine, l.launchMeta(issueCtx))
+	if sig := stopWatching(); sig != nil {
+		if err == nil {
+			l.revoke(ctx, client, grant)
+		}
+		l.report("redcoast-client: %v received before %s started\n", sig, l.client.name)
+		return 128 + int(sig.(syscall.Signal))
+	}
 	var refused *session.Refusal
 	switch {
 	case errors.As(err, &refused):
@@ -180,11 +188,43 @@ func (l *launcher) run(ctx context.Context) int {
 		return exitLauncherFailure
 	}
 	status := l.start(ctx, grant)
-	if err := client.Revoke(context.WithoutCancel(ctx), grant.Token); err != nil {
-		// The gateway ends the session itself after the idle expiry.
+	l.revoke(ctx, client, grant)
+	return status
+}
+
+// revoke ends the session, unless a signal arrives first. The gateway ends a session
+// that is not revoked itself after the idle expiry.
+func (l *launcher) revoke(ctx context.Context, client *session.Client, grant session.Grant) {
+	revokeCtx, stopWatching := l.untilSignal(context.WithoutCancel(ctx))
+	err := client.Revoke(revokeCtx, grant.Token)
+	stopWatching()
+	if err != nil {
 		l.report("redcoast-client: session %s not revoked: %v\n", grant.SessionID, err)
 	}
-	return status
+}
+
+// untilSignal returns a context that ends when the launcher receives a signal, and a
+// function that stops watching and returns the signal that ended it, or nil. Outside
+// start the launcher has no client to forward a signal to, so a signal ends whatever
+// it is waiting for.
+func (l *launcher) untilSignal(ctx context.Context) (context.Context, func() os.Signal) {
+	ctx, cancel := context.WithCancel(ctx)
+	stop, finished := make(chan struct{}), make(chan struct{})
+	var received os.Signal
+	go func() {
+		defer close(finished)
+		select {
+		case received = <-l.signals:
+			cancel()
+		case <-stop:
+		}
+	}()
+	return ctx, func() os.Signal {
+		close(stop)
+		<-finished
+		cancel()
+		return received
+	}
 }
 
 // configure reads the launcher's own variables and resolves the client's executable.
