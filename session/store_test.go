@@ -685,9 +685,10 @@ func TestAccountWrites(t *testing.T) {
 // v13Columns are the columns of the accounts table of version 13.
 var v13Columns = strings.Replace(accountColumns, "observation_since, ", "", 1)
 
-// toV13 turns a version-14 file back into a version-13 one: the accounts table as
-// versions 9, 10 and 13 left it, its rows kept, and user_version 13.
-var toV13 = []string{
+// toV13 turns a version-15 file back into a version-13 one: without the indexes of
+// version 15, the accounts table as versions 9, 10 and 13 left it, its rows kept, and
+// user_version 13.
+var toV13 = append(slices.Clone(undoV15),
 	"ALTER TABLE accounts RENAME TO accounts_v14_copy",
 	schemaV9,
 	"ALTER TABLE accounts ADD COLUMN token_ok INTEGER",
@@ -695,10 +696,10 @@ var toV13 = []string{
 	"ALTER TABLE accounts ADD COLUMN probe_ok INTEGER",
 	"ALTER TABLE accounts ADD COLUMN verified_at INTEGER",
 	schemaV13,
-	"INSERT INTO accounts (" + v13Columns + ") SELECT " + v13Columns + " FROM accounts_v14_copy",
+	"INSERT INTO accounts ("+v13Columns+") SELECT "+v13Columns+" FROM accounts_v14_copy",
 	"DROP TABLE accounts_v14_copy",
 	"PRAGMA user_version = 13",
-}
+)
 
 // TestMigrateToV14: a version-13 file gets the status kyc and the column
 // observation_since; every row keeps every value, the checks and the audit included, with
@@ -771,7 +772,7 @@ func TestMigrateToV14(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = migrated.Close() }()
-	if err := migrated.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 14 {
+	if err := migrated.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("version %d, %v", version, err)
 	}
 	after, initialized, err := migrated.Accounts(ctx)

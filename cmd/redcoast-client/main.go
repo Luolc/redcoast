@@ -18,7 +18,8 @@
 // REDCOAST_CLIENT_MACHINE (the client machine name reported over the socket, default:
 // the host name; over the network the gateway knows the machine by its credential).
 // Exit status is the client's; a failure before the client starts, a wrong command
-// line included, exits with 3.
+// line included, exits with 3, and a signal before it starts with 128 plus the
+// signal number.
 package main
 
 import (
@@ -56,9 +57,6 @@ const descendantGrace = 2 * time.Second
 // reapWait bounds the wait for killed descendants to disappear.
 const reapWait = 2 * time.Second
 
-// revokeTimeout bounds the revocation after the client exits.
-const revokeTimeout = 5 * time.Second
-
 // launcher is one run's configuration.
 type launcher struct {
 	socket     string
@@ -76,6 +74,9 @@ type launcher struct {
 	home       string
 	args       []string
 	launched   func(int) // called with the client's PID once it runs; tests use it
+	// issuing and revoking are how the session is asked for and revoked; zero for the
+	// session client's defaults. Tests shorten them.
+	issuing, revoking session.Retry
 }
 
 // client is what the launcher does differently for each program it starts.
@@ -162,8 +163,21 @@ func (l *launcher) run(ctx context.Context) int {
 		}
 		return exitLauncherFailure
 	}
-	client := &session.Client{Socket: l.socket, Address: l.address, Credential: l.credential}
-	grant, err := client.Issue(ctx, l.machine, l.launchMeta(ctx))
+	client := &session.Client{
+		Socket: l.socket, Address: l.address, Credential: l.credential, Issuing: l.issuing, Revoking: l.revoking,
+		Retrying: func(err error, wait time.Duration) {
+			l.report("redcoast-client: %v; trying again in %s\n", err, wait.Round(100*time.Millisecond))
+		},
+	}
+	issueCtx, stopWatching := l.untilSignal(ctx)
+	grant, err := client.Issue(issueCtx, l.machine, l.launchMeta(issueCtx))
+	if sig := stopWatching(); sig != nil {
+		if err == nil {
+			l.revoke(ctx, client, grant)
+		}
+		l.report("redcoast-client: %v received before %s started\n", sig, l.client.name)
+		return 128 + int(sig.(syscall.Signal))
+	}
 	var refused *session.Refusal
 	switch {
 	case errors.As(err, &refused):
@@ -175,13 +189,43 @@ func (l *launcher) run(ctx context.Context) int {
 		return exitLauncherFailure
 	}
 	status := l.start(ctx, grant)
-	revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeTimeout)
-	defer cancel()
-	if err := client.Revoke(revokeCtx, grant.Token); err != nil {
-		// The gateway ends the session itself after the idle expiry.
+	l.revoke(ctx, client, grant)
+	return status
+}
+
+// revoke ends the session, unless a signal arrives first. The gateway ends a session
+// that is not revoked itself after the idle expiry.
+func (l *launcher) revoke(ctx context.Context, client *session.Client, grant session.Grant) {
+	revokeCtx, stopWatching := l.untilSignal(context.WithoutCancel(ctx))
+	err := client.Revoke(revokeCtx, grant.Token)
+	stopWatching()
+	if err != nil {
 		l.report("redcoast-client: session %s not revoked: %v\n", grant.SessionID, err)
 	}
-	return status
+}
+
+// untilSignal returns a context that ends when the launcher receives a signal, and a
+// function that stops watching and returns the signal that ended it, or nil. Outside
+// start the launcher has no client to forward a signal to, so a signal ends whatever
+// it is waiting for.
+func (l *launcher) untilSignal(ctx context.Context) (context.Context, func() os.Signal) {
+	ctx, cancel := context.WithCancel(ctx)
+	stop, finished := make(chan struct{}), make(chan struct{})
+	var received os.Signal
+	go func() {
+		defer close(finished)
+		select {
+		case received = <-l.signals:
+			cancel()
+		case <-stop:
+		}
+	}()
+	return ctx, func() os.Signal {
+		close(stop)
+		<-finished
+		cancel()
+		return received
+	}
 }
 
 // configure reads the launcher's own variables and resolves the client's executable.

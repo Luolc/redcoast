@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 )
@@ -631,12 +632,12 @@ func TestMigrateToV12(t *testing.T) {
 	if err := store.RecordAudit(ctx, setupAlias, AuditEntry{SourceIP: "192.0.2.50", Action: "note"}, map[string]FieldChange{"n": {Old: "0", New: "1"}}); err != nil {
 		t.Fatal(err)
 	}
-	for _, statement := range []string{
+	for _, statement := range append(slices.Clone(undoV15),
 		"ALTER TABLE accounts DROP COLUMN receiver_email", "ALTER TABLE accounts DROP COLUMN proxy_provider", "ALTER TABLE accounts DROP COLUMN proxy_type",
 		"ALTER TABLE account_audit DROP COLUMN source_kind", "ALTER TABLE account_audit DROP COLUMN source_thread", "ALTER TABLE account_audit DROP COLUMN source_ts",
 		"ALTER TABLE account_setup DROP COLUMN source_kind", "ALTER TABLE account_setup DROP COLUMN source_thread", "ALTER TABLE account_setup DROP COLUMN source_ts",
 		"ALTER TABLE account_setup DROP COLUMN wait_until", "ALTER TABLE account_setup DROP COLUMN wait_until_set", "PRAGMA user_version = 11",
-	} {
+	) {
 		if _, err := store.db.Exec(statement); err != nil {
 			t.Fatal(err)
 		}
@@ -677,9 +678,9 @@ func TestMigrateToV13(t *testing.T) {
 	if _, err := store.ImportAccounts(ctx, []AccountRow{old}); err != nil {
 		t.Fatal(err)
 	}
-	for _, statement := range []string{
+	for _, statement := range append(slices.Clone(undoV15),
 		"ALTER TABLE accounts DROP COLUMN receiver_email", "ALTER TABLE accounts DROP COLUMN proxy_provider", "ALTER TABLE accounts DROP COLUMN proxy_type", "PRAGMA user_version = 12",
-	} {
+	) {
 		if _, err := store.db.Exec(statement); err != nil {
 			t.Fatal(err)
 		}

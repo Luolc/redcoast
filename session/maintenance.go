@@ -24,6 +24,13 @@ const pruneBatch = 1000
 // pruneInterval is how often RunRetention prunes.
 const pruneInterval = 24 * time.Hour
 
+// IdleExpiryInterval is how often the gateway runs RunIdleExpiry. A machine's session
+// limit leaves idle sessions out whether or not they have been ended yet, so the interval
+// only bounds how long one past the idle expiry still shows as live, for instance on the
+// dashboard. A run that finds nothing reads the index of live sessions in one write
+// transaction and writes nothing.
+const IdleExpiryInterval = 10 * time.Minute
+
 // Retention is how long Prune keeps traffic rows and the quota history, and closed
 // binding_history rows and ended sessions.
 type Retention struct {
@@ -220,6 +227,31 @@ func (s *Store) RunRetention(ctx context.Context, r Retention) error {
 			log.Printf("retention: %v", err)
 		} else {
 			log.Printf("retention: deleted traffic=%d quota_history=%d binding_history=%d sessions=%d vacuum=%t", pruned.Traffic, pruned.QuotaHistory, pruned.History, pruned.Sessions, vacuumed)
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+
+// RunIdleExpiry ends idle sessions with ExpireIdle once at start and then every interval
+// until ctx is canceled. A failed run is logged and retried at the next one; it never
+// stops the gateway.
+func (s *Store) RunIdleExpiry(ctx context.Context, interval time.Duration) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		ended, err := s.ExpireIdle(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+		switch {
+		case err != nil:
+			log.Printf("idle expiry: ended %d sessions, then: %v", ended, err)
+		case ended > 0:
+			log.Printf("idle expiry: ended %d sessions", ended)
 		}
 		select {
 		case <-ctx.Done():

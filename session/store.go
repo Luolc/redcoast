@@ -35,7 +35,7 @@ const (
 
 // schemaVersion is stored in PRAGMA user_version. Each version's tables are created by
 // migrate when the file's version is lower.
-const schemaVersion = 14
+const schemaVersion = 15
 
 // schema creates the tables of version 1. Timestamps are Unix milliseconds in UTC.
 const schema = `
@@ -272,7 +272,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	for _, step := range []struct {
 		version int
 		apply   func(context.Context, *sql.Tx) error
-	}{{1, s.migrateToV1}, {2, migrateToV2}, {3, migrateToV3}, {4, migrateToV4}, {5, migrateToV5}, {6, migrateToV6}, {7, migrateToV7}, {8, migrateToV8}, {9, migrateToV9}, {10, migrateToV10}, {11, migrateToV11}, {12, migrateToV12}, {13, migrateToV13}, {14, migrateToV14}} {
+	}{{1, s.migrateToV1}, {2, migrateToV2}, {3, migrateToV3}, {4, migrateToV4}, {5, migrateToV5}, {6, migrateToV6}, {7, migrateToV7}, {8, migrateToV8}, {9, migrateToV9}, {10, migrateToV10}, {11, migrateToV11}, {12, migrateToV12}, {13, migrateToV13}, {14, migrateToV14}, {15, migrateToV15}} {
 		if version < step.version {
 			if err := step.apply(ctx, tx); err != nil {
 				return err
@@ -372,6 +372,24 @@ func migrateToV7(ctx context.Context, tx *sql.Tx) error {
 func migrateToV8(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, "ALTER TABLE traffic ADD COLUMN failure TEXT"); err != nil {
 		return fmt.Errorf("session store migration v8: %v", err)
+	}
+	return nil
+}
+
+// schemaV15 indexes the live sessions, so that the queries a session issue or a binding
+// runs under the write lock read the few live rows instead of every session ever
+// issued: by machine for its session limit, and by last request for the idle expiry
+// and the active count of selection. Each query names ended_at IS NULL, which lets
+// SQLite use these partial indexes.
+const schemaV15 = `
+CREATE INDEX sessions_live_machine ON sessions(client_machine) WHERE ended_at IS NULL;
+CREATE INDEX sessions_live_seen ON sessions(last_seen_at) WHERE ended_at IS NULL;
+`
+
+// migrateToV15 creates the indexes of schemaV15; the rows stay as they are.
+func migrateToV15(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, schemaV15); err != nil {
+		return fmt.Errorf("session store migration v15: %v", err)
 	}
 	return nil
 }
