@@ -6,12 +6,16 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -466,15 +470,14 @@ func TestExits(t *testing.T) {
 	}
 	t.Run("gateway_unreachable", func(t *testing.T) {
 		_, l, _, out := launch(t, false, "exit0")
+		l.issuing = quickRetry
 		if status := l.run(context.Background()); status != exitLauncherFailure {
 			t.Fatalf("exit status %d, want %d", status, exitLauncherFailure)
 		}
 		if _, err := os.Stat(out + ".env"); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("claude was started without a session")
 		}
-		if msg := stderrOf(t, l); !strings.Contains(msg, "no session from the gateway") {
-			t.Fatalf("stderr %q does not name the cause", msg)
-		}
+		checkNoSession(t, stderrOf(t, l))
 	})
 	t.Run("preflight_refusal_does_not_start_claude", func(t *testing.T) {
 		_, l, _, out := launch(t, true, "exit0")
@@ -503,6 +506,168 @@ func TestExits(t *testing.T) {
 			t.Fatalf("stderr %q: must report a toggle conflict, not an override", msg)
 		}
 	})
+}
+
+// quickRetry is the session client's retry with short timeouts and waits.
+var quickRetry = session.Retry{Attempts: 3, Timeout: 200 * time.Millisecond, Backoff: time.Millisecond}
+
+// checkNoSession checks the launcher's stderr after the gateway gave no session over
+// an unreachable or unanswering socket: two retry notices, then the line callers match
+// on, "no session from the gateway: session socket unavailable", which only the last
+// line contains.
+func checkNoSession(t *testing.T, stderr string) {
+	t.Helper()
+	lines := strings.Split(strings.TrimSuffix(stderr, "\n"), "\n")
+	if len(lines) != 3 || !strings.HasPrefix(lines[2], "redcoast-client: no session from the gateway: session socket unavailable: ") {
+		t.Fatalf("stderr %q: want two retry notices and the no-session line", stderr)
+	}
+	for _, line := range lines[:2] {
+		if !strings.Contains(line, "; trying again in ") || strings.Contains(line, "no session from the gateway") {
+			t.Fatalf("retry notice %q", line)
+		}
+	}
+}
+
+// TestSessionRetries checks the launcher against a gateway that answers late or with
+// 5xx: when the third session request is answered, claude runs and the session is
+// revoked on the second try; when no request is answered, the launcher exits 3
+// without starting claude and its last line is the one callers match on.
+func TestSessionRetries(t *testing.T) {
+	grant := `{"session_id":"s1","token":"rcs_synthetic-session-token","reverse_proxy":"http://127.0.0.1:8789","forward_proxy":"127.0.0.1:8791"}`
+	for _, test := range []struct {
+		name            string
+		answerIssue     func(n int, w http.ResponseWriter, r *http.Request)
+		status          int
+		issues, revokes int32
+		retryNotices    int
+	}{
+		{"answered_on_third_try", func(n int, w http.ResponseWriter, r *http.Request) {
+			if n <= 2 {
+				_, _ = io.Copy(io.Discard, r.Body)
+				<-r.Context().Done()
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, grant)
+		}, 0, 3, 2, 3},
+		{"never_answered", func(_ int, _ http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+		}, exitLauncherFailure, 3, 0, 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, l, _, out := launch(t, false, "exit0")
+			l.issuing = quickRetry
+			l.revoking = session.Retry{Attempts: 2, Timeout: quickRetry.Timeout, Backoff: quickRetry.Backoff}
+			listener, err := net.Listen("unix", environment(l.environ)["REDCOAST_CLIENT_SOCKET"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var issues, revokes atomic.Int32
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					test.answerIssue(int(issues.Add(1)), w, r)
+					return
+				}
+				if revokes.Add(1) == 1 {
+					http.Error(w, "session store unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			server.Listener = listener
+			server.Start()
+			t.Cleanup(server.Close)
+			status := l.run(context.Background())
+			stderr := stderrOf(t, l)
+			if status != test.status {
+				t.Fatalf("exit status %d, want %d; stderr %s", status, test.status, stderr)
+			}
+			if issues.Load() != test.issues || revokes.Load() != test.revokes {
+				t.Fatalf("gateway got %d session requests and %d revocations, want %d and %d", issues.Load(), revokes.Load(), test.issues, test.revokes)
+			}
+			if got := strings.Count(stderr, "; trying again in "); got != test.retryNotices {
+				t.Fatalf("%d retry notices, want %d; stderr %s", got, test.retryNotices, stderr)
+			}
+			if status == 0 {
+				if strings.Contains(stderr, "no session") || strings.Contains(stderr, "not revoked") {
+					t.Fatalf("stderr %s", stderr)
+				}
+				return
+			}
+			if _, err := os.Stat(out + ".env"); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("claude was started without a session")
+			}
+			checkNoSession(t, stderr)
+		})
+	}
+}
+
+// TestSignalDuringSessionCalls checks that a signal the launcher receives while it asks
+// for the session or revokes it ends that call at once: during the session request the
+// launcher starts no claude, prints no no-session line and exits 128 plus the signal
+// number; during the revocation it reports the session not revoked and exits with
+// claude's status.
+func TestSignalDuringSessionCalls(t *testing.T) {
+	grant := `{"session_id":"s1","token":"rcs_synthetic-session-token","reverse_proxy":"http://127.0.0.1:8789","forward_proxy":"127.0.0.1:8791"}`
+	for _, test := range []struct {
+		name       string
+		hangIssue  bool
+		status     int
+		wantStderr func(string) bool
+	}{
+		{"during_issue", true, 128 + int(syscall.SIGTERM), func(stderr string) bool {
+			return stderr == "redcoast-client: terminated received before claude started\n"
+		}},
+		{"during_revoke", false, 0, func(stderr string) bool {
+			return strings.HasPrefix(stderr, "redcoast-client: session s1 not revoked: session socket unavailable: ")
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, l, signals, out := launch(t, false, "exit0")
+			// Each attempt would take a minute: only the signal can end the call in time.
+			l.issuing = session.Retry{Attempts: 3, Timeout: time.Minute, Backoff: time.Millisecond}
+			l.revoking = session.Retry{Attempts: 2, Timeout: time.Minute, Backoff: time.Millisecond}
+			listener, err := net.Listen("unix", environment(l.environ)["REDCOAST_CLIENT_SOCKET"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var requests atomic.Int32
+			hung := make(chan struct{}, 1)
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.Method == http.MethodPost && !test.hangIssue {
+					w.WriteHeader(http.StatusCreated)
+					_, _ = io.WriteString(w, grant)
+					return
+				}
+				_, _ = io.Copy(io.Discard, r.Body)
+				hung <- struct{}{}
+				<-r.Context().Done()
+			}))
+			server.Listener = listener
+			server.Start()
+			t.Cleanup(server.Close)
+			result := make(chan int, 1)
+			go func() { result <- l.run(context.Background()) }()
+			<-hung
+			signals <- syscall.SIGTERM
+			select {
+			case status := <-result:
+				if stderr := stderrOf(t, l); status != test.status || !test.wantStderr(stderr) {
+					t.Fatalf("exit status %d, want %d; stderr %q", status, test.status, stderr)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the signal did not end the session call")
+			}
+			if got := requests.Load(); test.hangIssue && got != 1 || !test.hangIssue && got != 2 {
+				t.Fatalf("gateway got %d requests", got)
+			}
+			if _, err := os.Stat(out + ".env"); test.hangIssue != errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("claude started: %v, want %v", err == nil, !test.hangIssue)
+			}
+		})
+	}
 }
 
 // TestOrphanReapedWhileClaudeRuns checks that a process adopted from claude's tree is
