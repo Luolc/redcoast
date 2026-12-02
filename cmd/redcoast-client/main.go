@@ -18,7 +18,8 @@
 // REDCOAST_CLIENT_MACHINE (the client machine name reported over the socket, default:
 // the host name; over the network the gateway knows the machine by its credential).
 // Exit status is the client's; a failure before the client starts, a wrong command
-// line included, exits with 3.
+// line included, exits with 3, and a signal before it starts with 128 plus the
+// signal number.
 package main
 
 import (
