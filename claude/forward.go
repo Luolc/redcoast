@@ -236,7 +236,7 @@ func (f *forwardProxy) open(w http.ResponseWriter, r *http.Request, a *account, 
 		http.Error(w, "exit unavailable", http.StatusBadGateway)
 		return nil, nil
 	}
-	reader, status := openTunnel(conn, r.Host, a.exitAuthorization())
+	reader, status, _ := openTunnel(conn, r.Host, a.exitAuthorization())
 	record.ExitStatus = status
 	if status != http.StatusOK {
 		closeQuietly(conn)
@@ -317,27 +317,32 @@ func splitTarget(target string) (string, int) {
 	return host, number
 }
 
+// errResponseHead is wrapped by openTunnel's error when the exit's response head could
+// not be read.
+var errResponseHead = errors.New("exit's response head not read")
+
 // openTunnel asks the exit to CONNECT to target with authorization and returns the
 // reader positioned after the exit's response head, with the exit's status, or 0 when
-// no valid response arrived within ten seconds.
-func openTunnel(exit net.Conn, target, authorization string) (*bufio.Reader, int) {
+// no valid response arrived within ten seconds. With 0 the error says what failed; only
+// the egress check's reach reads it.
+func openTunnel(exit net.Conn, target, authorization string) (*bufio.Reader, int, error) {
 	if err := exit.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		return nil, 0
+		return nil, 0, err
 	}
 	request := "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\nProxy-Authorization: " + authorization + "\r\n\r\n"
 	if _, err := io.WriteString(exit, request); err != nil {
-		return nil, 0
+		return nil, 0, err
 	}
 	reader := bufio.NewReader(exit)
 	response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
 	if err != nil {
-		return nil, 0
+		return nil, 0, fmt.Errorf("%w: %w", errResponseHead, err)
 	}
 	// A CONNECT response has no body; the next bytes belong to the tunnel.
 	if err := exit.SetDeadline(time.Time{}); err != nil {
-		return nil, 0
+		return nil, 0, err
 	}
-	return reader, response.StatusCode
+	return reader, response.StatusCode, nil
 }
 
 // splice copies bytes both ways until either side ends, ctx ends, no byte has moved
