@@ -149,7 +149,9 @@ func newReloadFixture(t *testing.T) *reloadFixture {
 	}
 	f.accounts = claude.NewAccounts(set, store)
 	upstream, _ := url.Parse("https://upstream.example.test")
-	f.reload = reloader(f.cfg, store, f.accounts, creds, claude.NewEgress(f.accounts, store, upstream))
+	egress := claude.NewEgress(f.accounts, store, upstream)
+	egress.ReachRetryDelay = 0
+	f.reload = reloader(f.cfg, store, f.accounts, creds, egress)
 	return f
 }
 

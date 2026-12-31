@@ -558,12 +558,14 @@ var codexUpstream, _ = url.Parse(Upstream)
 // the exit is asked to CONNECT to chatgpt.com:443, the host of the Codex upstream,
 // with the proxy credentials and no account token. A 403 sets the account aside, so
 // inference gets 503 and nothing goes upstream, without a pause; a later 200 ends the
-// set-aside without resume; no answer sets nothing aside and marks health degraded.
-// A needs_reimport pause stays when the set-aside ends. Control arm: the first sweep,
-// whose CONNECT gets 200, sets nothing aside.
+// set-aside without resume; no answer to the CONNECT and to the one asked again sets
+// nothing aside and marks health degraded. A needs_reimport pause stays when the
+// set-aside ends. Control arm: the first sweep, whose CONNECT gets 200, sets nothing
+// aside.
 func TestEgressUpstreamReach(t *testing.T) {
 	g := newGateway(t)
 	egress := claude.NewEgress(g.accounts, g.store, codexUpstream)
+	egress.ReachRetryDelay = 0
 	var mu sync.Mutex
 	reach := http.StatusOK
 	var connects []string
@@ -623,8 +625,17 @@ func TestEgressUpstreamReach(t *testing.T) {
 	if status := inference(); status != http.StatusServiceUnavailable || len(g.exit.exchanges()) != before {
 		t.Fatalf("inference while set aside: %d, %d requests reached the exit", status, len(g.exit.exchanges())-before)
 	}
+	mu.Lock()
+	asked := len(connects)
+	mu.Unlock()
 	if answer := sweep(0); !slices.Contains(answer.Reasons, refused) || !slices.Contains(answer.Reasons, "sample-a: egress check got no answer to CONNECT chatgpt.com") {
 		t.Fatalf("after no answer: health %+v", answer)
+	}
+	mu.Lock()
+	asked = len(connects) - asked
+	mu.Unlock()
+	if asked != 2 {
+		t.Fatalf("%d CONNECTs to chatgpt.com in the sweep without an answer, want 2", asked)
 	}
 	if answer := sweep(http.StatusOK); slices.Contains(answer.Reasons, refused) || inference() != http.StatusOK {
 		t.Fatalf("after a 200: health %+v, set aside %v", answer, g.accounts.SetAside())

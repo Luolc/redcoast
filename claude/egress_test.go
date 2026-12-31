@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -19,7 +20,9 @@ import (
 	"net/netip"
 	"net/url"
 	"reflect"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -31,8 +34,9 @@ import (
 // service, recording the targets and the Authorization headers of the CONNECTs; the
 // echo service answers with ip and status, or with body when it is set (a 302 points
 // at another host), and records the Authorization headers it received. A CONNECT to a
-// target other than the echo host gets reach[proxy user] instead when it is set: that
-// status, or no answer at all for noAnswer.
+// target other than the echo host gets the next of next[proxy user] instead while
+// any is left, then reach[proxy user] when it is set: that status, or one of the ways
+// of not answering below. 200 among the next ones tunnels.
 type echoService struct {
 	proxy    *httptest.Server
 	addr     string // the echo service itself, which a direct account reaches without the proxy
@@ -42,13 +46,19 @@ type echoService struct {
 	status   int
 	body     string
 	reach    map[string]int
+	next     map[string][]int
 	targets  []string
 	tokens   []string
 	connects []string
 }
 
-// noAnswer as a reach status makes the proxy close the connection without answering.
-const noAnswer = -1
+// The reach statuses of an exit that does not answer: noAnswer closes the connection,
+// noAnswerReset resets it, and noAnswerHang holds it until the client closes it.
+const (
+	noAnswer      = -1
+	noAnswerReset = -2
+	noAnswerHang  = -3
+)
 
 // testUpstream is the upstream the egress checks of these tests ask the exits to reach.
 var testUpstream = &url.URL{Scheme: "https", Host: "api.anthropic.com"}
@@ -92,12 +102,23 @@ func newEchoService(t *testing.T, ip string) *echoService {
 		s.targets = append(s.targets, r.Host)
 		s.connects = append(s.connects, r.Header.Get("Authorization"))
 		reach, refuse := s.reach[user]
+		if next := s.next[user]; len(next) > 0 && r.Host != "ip.oxylabs.io:443" {
+			reach, refuse, s.next[user] = next[0], next[0] != http.StatusOK, next[1:]
+		}
 		s.mu.Unlock()
 		if refuse && r.Host != "ip.oxylabs.io:443" {
-			if reach == noAnswer {
-				if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
-					_ = conn.Close()
+			if reach < 0 {
+				conn, _, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					return
 				}
+				switch reach {
+				case noAnswerReset:
+					_ = conn.(*net.TCPConn).SetLinger(0)
+				case noAnswerHang:
+					_, _ = io.Copy(io.Discard, conn)
+				}
+				_ = conn.Close()
 				return
 			}
 			http.Error(w, "forbidden by the exit", reach)
@@ -173,6 +194,17 @@ func (s *echoService) setReach(alias string, status int) {
 	s.reach["synthetic-user-"+alias] = status
 }
 
+// setReachNext makes the proxy answer the next CONNECTs of alias's account to any
+// target but the echo host with statuses, one each, before it answers as setReach says.
+func (s *echoService) setReachNext(alias string, statuses ...int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.next == nil {
+		s.next = map[string][]int{}
+	}
+	s.next["synthetic-user-"+alias] = statuses
+}
+
 // seen returns the CONNECT targets and the Authorization headers of the CONNECTs so far.
 func (s *echoService) seen() (targets, authorizations []string) {
 	s.mu.Lock()
@@ -191,6 +223,7 @@ func newEgressHarness(t *testing.T, echo *echoService, expected map[string]strin
 	}
 	e := NewEgress(h.accounts, h.store, testUpstream)
 	e.rootCAs = echo.roots
+	e.ReachRetryDelay = 0
 	return h, e
 }
 
@@ -342,7 +375,7 @@ func TestReloadWithEgressCheck(t *testing.T) {
 			echo.setReach("sample-b", map[string]int{"upstream_refused": http.StatusForbidden, "upstream_unanswered": noAnswer}[arm])
 			h := newReloadHarness(t, onlyA)
 			e := NewEgress(h.accounts, h.store, testUpstream)
-			e.rootCAs = echo.roots
+			e.rootCAs, e.ReachRetryDelay = echo.roots, 0
 			// Every account's exit is the fake exit; the check reaches the echo proxy instead.
 			proxy, _ := url.Parse(echo.proxy.URL)
 			h.rewrite(aAndB)
@@ -618,8 +651,9 @@ func TestReloadMigrationSkipsSetAside(t *testing.T) {
 // TestDirectEgressCheck checks the egress check of a direct account: it reads the IP
 // echo and dials the upstream from the gateway, without the proxy and in the family of
 // expected_egress_ip only, and sends nothing on the upstream connection. A connection is
-// the exit's 200; a failed dial is no answer, marking health degraded and setting
-// nothing aside; an IP that differs pauses the account and skips the dial.
+// the exit's 200; a failed dial is tried once more, and a second failed dial is no
+// answer, marking health degraded and setting nothing aside; an IP that differs pauses
+// the account and skips the dial.
 func TestDirectEgressCheck(t *testing.T) {
 	for _, test := range []struct {
 		name, expected, read string
@@ -674,14 +708,18 @@ func TestDirectEgressCheck(t *testing.T) {
 			}
 			h.accounts.set.Load().byAlias["sample-d"] = a
 			e := NewEgress(h.accounts, h.store, testUpstream)
-			e.rootCAs = echo.roots
+			e.rootCAs, e.ReachRetryDelay = echo.roots, 0
 			if err := e.Sweep(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			network := map[bool]string{true: "tcp4", false: "tcp6"}[netip.MustParseAddr(test.expected).Is4()]
 			want := []string{network + " ip.oxylabs.io:443", network + " api.anthropic.com:443"}
-			if test.upstream == "" {
+			switch test.upstream {
+			case "":
 				want = want[:1]
+			case "unanswered":
+				// A failed dial is tried once more.
+				want = append(want, want[1])
 			}
 			mu.Lock()
 			defer mu.Unlock()
@@ -707,6 +745,189 @@ func TestDirectEgressCheck(t *testing.T) {
 			}
 			if answer := readHealth(t, e); answer.Status != test.health.Status || !slices.Equal(answer.Reasons, test.health.Reasons) {
 				t.Fatalf("health %+v, want %+v", answer, test.health)
+			}
+		})
+	}
+}
+
+// TestEgressReachRetry checks that the reach check asks the exit a second time only
+// when the first CONNECT gets no answer, and takes the second answer: no answer and
+// then 200 is ok, no answer twice is unanswered, and a first 200 or 403 is taken
+// without a second CONNECT. When the check's context ends while it waits to ask again,
+// it does not ask; nor when the context's deadline leaves less than the wait and a
+// whole attempt, which it logs. Control arm: a deadline that leaves enough asks again.
+func TestEgressReachRetry(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		answers  []int
+		delay    time.Duration
+		cancel   time.Duration // after which the check's context is canceled; 0: never
+		deadline time.Duration // of the check's context; 0: none
+		upstream string
+		connects int
+	}{
+		{"unanswered_then_ok", []int{noAnswer, http.StatusOK}, 0, 0, 0, "ok", 2},
+		{"unanswered_twice", []int{noAnswer, noAnswer}, 0, 0, 0, "unanswered", 2},
+		{"ok_first", []int{http.StatusOK, noAnswer}, 0, 0, 0, "ok", 1},
+		{"refused_first", []int{http.StatusForbidden, http.StatusOK}, 0, 0, 0, "refused", 1},
+		{"canceled_while_waiting", []int{noAnswer, http.StatusOK}, time.Hour, time.Second, 0, "unanswered", 1},
+		{"deadline_too_near", []int{noAnswer, http.StatusOK}, 2 * time.Second, 0, egressTimeout + time.Second, "unanswered", 1},
+		{"deadline_far_enough", []int{noAnswer, http.StatusOK}, 0, 0, egressTimeout + 10*time.Second, "ok", 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			echo := newEchoService(t, "192.0.2.1")
+			h, e := newEgressHarness(t, echo, map[string]string{"sample-a": "192.0.2.1"})
+			e.ReachRetryDelay = test.delay
+			echo.setReachNext("sample-a", test.answers...)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if test.cancel > 0 {
+				time.AfterFunc(test.cancel, cancel)
+			}
+			if test.deadline > 0 {
+				ctx, cancel = context.WithTimeout(ctx, test.deadline)
+				defer cancel()
+			}
+			logged := captureLog(t)
+			a := h.accounts.set.Load().lookup("sample-a")
+			start := time.Now()
+			_ = e.Check(ctx, a)
+			if elapsed := time.Since(start); elapsed > time.Minute {
+				t.Fatalf("check took %s", elapsed)
+			}
+			targets, _ := echo.seen()
+			connects := strings.Count(strings.Join(targets, " "), "api.anthropic.com:443")
+			if got := e.lastCheck(a).Upstream; got != test.upstream || connects != test.connects {
+				t.Fatalf("upstream %q after %d CONNECTs, want %q after %d", got, connects, test.upstream, test.connects)
+			}
+			// A second attempt that a canceled context makes fails before its CONNECT,
+			// so only the log tells it was made.
+			if second := len(logged.lines("attempt=2")) > 0; second != (test.connects == 2) {
+				t.Fatalf("second attempt logged %t after %d CONNECTs", second, connects)
+			}
+			if skipped := len(logged.lines("retry skipped: deadline")) > 0; skipped != (test.name == "deadline_too_near") {
+				t.Fatalf("retry skipped for the deadline logged %t", skipped)
+			}
+		})
+	}
+}
+
+// TestEgressReachCauses checks the log of a reach check whose CONNECTs get no answer:
+// a line for each attempt with its number, cause and elapsed time, then the line that
+// names the outcome unanswered, none of them carrying the exit's address or the proxy
+// credentials. An exit that cannot be dialed is dial_failed, one that closes or resets
+// the connection is closed, and one that holds it until the attempt's context ends is
+// timeout; that context ending, no second attempt follows.
+func TestEgressReachCauses(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		reach int // the exit's answer; 0: the exit cannot be dialed
+		want  []string
+	}{
+		{"dial_failed", 0, []string{"dial_failed", "dial_failed"}},
+		{"closed", noAnswer, []string{"closed", "closed"}},
+		{"reset", noAnswerReset, []string{"closed", "closed"}},
+		{"timeout", noAnswerHang, []string{"timeout"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			echo := newEchoService(t, "192.0.2.1")
+			h, e := newEgressHarness(t, echo, map[string]string{"sample-a": "192.0.2.1"})
+			a := h.accounts.set.Load().lookup("sample-a")
+			exitAddress := a.exit.Host
+			if test.reach == 0 {
+				exitAddress = closedAddress(t)
+				a.exit = &url.URL{Scheme: "http", Host: exitAddress}
+			} else {
+				echo.setReach("sample-a", test.reach)
+			}
+			ctx := t.Context()
+			if test.reach == noAnswerHang {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, time.Second)
+				defer cancel()
+			}
+			logged := captureLog(t)
+			_ = e.Check(ctx, a)
+			if got := e.lastCheck(a).Upstream; got != "unanswered" {
+				t.Fatalf("upstream %q, want unanswered", got)
+			}
+			attempt := regexp.MustCompile(`egress: alias=sample-a CONNECT api\.anthropic\.com:443 attempt=(\d) no answer cause=(\w+) elapsed=\d+(\.\d+)?(ms|s)\n$`)
+			var causes []string
+			for i, line := range logged.lines("attempt=") {
+				match := attempt.FindStringSubmatch(line)
+				if match == nil || match[1] != strconv.Itoa(i+1) {
+					t.Fatalf("attempt line %q", line)
+				}
+				causes = append(causes, match[2])
+			}
+			if !slices.Equal(causes, test.want) {
+				t.Fatalf("causes %v, want %v", causes, test.want)
+			}
+			if final := logged.lines("upstream=unanswered, set-aside unchanged"); len(final) != 1 {
+				t.Fatalf("outcome lines %q", final)
+			}
+			for _, line := range logged.lines("egress:") {
+				if strings.Contains(line, exitAddress) || strings.Contains(line, "synthetic-user-") || strings.Contains(line, "Synthetic-Password-") || strings.Contains(line, "Basic ") {
+					t.Fatalf("log line carries the exit or its credentials: %q", line)
+				}
+			}
+		})
+	}
+}
+
+// hurriedConn moves every deadline set on it to 50ms from now, so that openTunnel's
+// ten seconds pass at once.
+type hurriedConn struct{ net.Conn }
+
+// SetDeadline sets a deadline 50ms from now in place of t, unless t clears it.
+func (c hurriedConn) SetDeadline(t time.Time) error {
+	if !t.IsZero() {
+		t = time.Now().Add(50 * time.Millisecond)
+	}
+	return c.Conn.SetDeadline(t)
+}
+
+// TestNoAnswerCause checks the cause the reach check names for what openTunnel met on
+// the exit's connection: no response head before openTunnel's deadline is timeout, the
+// exit closing the connection is closed, and an answer that is not an HTTP response
+// head is malformed; a 200 has no cause. A canceled check is canceled, whatever the
+// exit did.
+func TestNoAnswerCause(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		exit   func(net.Conn) // what the exit does once it read the CONNECT
+		cancel bool
+		want   string
+	}{
+		{"silent", func(net.Conn) {}, false, "timeout"},
+		{"closes", func(c net.Conn) { _ = c.Close() }, false, "closed"},
+		{"not_http", func(c net.Conn) { _, _ = io.WriteString(c, "SSH-2.0-synthetic\r\n\r\n") }, false, "malformed"},
+		{"answers", func(c net.Conn) { _, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n") }, false, ""},
+		{"canceled", func(c net.Conn) { _ = c.Close() }, true, "canceled"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client, exit := net.Pipe()
+			t.Cleanup(func() {
+				closeQuietly(client)
+				closeQuietly(exit)
+			})
+			go func() {
+				if _, err := http.ReadRequest(bufio.NewReader(exit)); err == nil {
+					test.exit(exit)
+				}
+			}()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if test.cancel {
+				cancel()
+			}
+			_, status, err := openTunnel(hurriedConn{client}, "api.anthropic.com:443", "Basic c3ludGhldGlj")
+			cause := ""
+			if status == 0 {
+				cause = noAnswerCause(ctx, err, true)
+			}
+			if cause != test.want || (test.want == "") != (status == http.StatusOK) {
+				t.Fatalf("status %d, cause %q (%v); want %q", status, cause, err, test.want)
 			}
 		})
 	}
