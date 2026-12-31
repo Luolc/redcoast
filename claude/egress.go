@@ -118,10 +118,10 @@ func (e *Egress) Check(ctx context.Context, a *account) error {
 
 // reach asks a's exit, with the proxy credentials and nothing else, to CONNECT to the
 // upstream, and once more after ReachRetryDelay when the first attempt gets no answer.
-// It returns the status of the last attempt, 0 when neither got an answer; when ctx
-// ends before the second attempt, that attempt is not made. Each attempt without an
-// answer is logged with its cause and how long it took, and so is an answer to the
-// second.
+// It returns the status of the last attempt, 0 when neither got an answer. The second
+// attempt is not made when ctx has a deadline too near for the wait and a whole
+// attempt, or when ctx ends during the wait. Each attempt without an answer is logged
+// with its cause and how long it took, and so is an answer to the second.
 func (e *Egress) reach(ctx context.Context, a *account) int {
 	for attempt := 1; ; attempt++ {
 		start := time.Now()
@@ -135,6 +135,12 @@ func (e *Egress) reach(ctx context.Context, a *account) int {
 		}
 		log.Printf("egress: alias=%s CONNECT %s attempt=%d no answer cause=%s elapsed=%s", a.alias, e.upstream, attempt, cause, elapsed)
 		if attempt == 2 {
+			return 0
+		}
+		// A reload checks its accounts one after another under one deadline; a second
+		// attempt that may not finish before it only takes time from the accounts after.
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < e.ReachRetryDelay+egressTimeout {
+			log.Printf("egress: alias=%s CONNECT %s not asked again: retry skipped: deadline in %s", a.alias, e.upstream, time.Until(deadline).Round(time.Millisecond))
 			return 0
 		}
 		timer := time.NewTimer(e.ReachRetryDelay)

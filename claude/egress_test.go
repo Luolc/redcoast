@@ -754,33 +754,41 @@ func TestDirectEgressCheck(t *testing.T) {
 // when the first CONNECT gets no answer, and takes the second answer: no answer and
 // then 200 is ok, no answer twice is unanswered, and a first 200 or 403 is taken
 // without a second CONNECT. When the check's context ends while it waits to ask again,
-// it does not ask.
+// it does not ask; nor when the context's deadline leaves less than the wait and a
+// whole attempt, which it logs. Control arm: a deadline that leaves enough asks again.
 func TestEgressReachRetry(t *testing.T) {
 	for _, test := range []struct {
 		name     string
 		answers  []int
 		delay    time.Duration
-		timeout  time.Duration // of the check's context; 0: none
+		cancel   time.Duration // after which the check's context is canceled; 0: never
+		deadline time.Duration // of the check's context; 0: none
 		upstream string
 		connects int
 	}{
-		{"unanswered_then_ok", []int{noAnswer, http.StatusOK}, 0, 0, "ok", 2},
-		{"unanswered_twice", []int{noAnswer, noAnswer}, 0, 0, "unanswered", 2},
-		{"ok_first", []int{http.StatusOK, noAnswer}, 0, 0, "ok", 1},
-		{"refused_first", []int{http.StatusForbidden, http.StatusOK}, 0, 0, "refused", 1},
-		{"context_ends_while_waiting", []int{noAnswer, http.StatusOK}, time.Hour, time.Second, "unanswered", 1},
+		{"unanswered_then_ok", []int{noAnswer, http.StatusOK}, 0, 0, 0, "ok", 2},
+		{"unanswered_twice", []int{noAnswer, noAnswer}, 0, 0, 0, "unanswered", 2},
+		{"ok_first", []int{http.StatusOK, noAnswer}, 0, 0, 0, "ok", 1},
+		{"refused_first", []int{http.StatusForbidden, http.StatusOK}, 0, 0, 0, "refused", 1},
+		{"canceled_while_waiting", []int{noAnswer, http.StatusOK}, time.Hour, time.Second, 0, "unanswered", 1},
+		{"deadline_too_near", []int{noAnswer, http.StatusOK}, 2 * time.Second, 0, egressTimeout + time.Second, "unanswered", 1},
+		{"deadline_far_enough", []int{noAnswer, http.StatusOK}, 0, 0, egressTimeout + 10*time.Second, "ok", 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			echo := newEchoService(t, "192.0.2.1")
 			h, e := newEgressHarness(t, echo, map[string]string{"sample-a": "192.0.2.1"})
 			e.ReachRetryDelay = test.delay
 			echo.setReachNext("sample-a", test.answers...)
-			ctx := t.Context()
-			if test.timeout > 0 {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, test.timeout)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if test.cancel > 0 {
+				time.AfterFunc(test.cancel, cancel)
+			}
+			if test.deadline > 0 {
+				ctx, cancel = context.WithTimeout(ctx, test.deadline)
 				defer cancel()
 			}
+			logged := captureLog(t)
 			a := h.accounts.set.Load().lookup("sample-a")
 			start := time.Now()
 			_ = e.Check(ctx, a)
@@ -791,6 +799,14 @@ func TestEgressReachRetry(t *testing.T) {
 			connects := strings.Count(strings.Join(targets, " "), "api.anthropic.com:443")
 			if got := e.lastCheck(a).Upstream; got != test.upstream || connects != test.connects {
 				t.Fatalf("upstream %q after %d CONNECTs, want %q after %d", got, connects, test.upstream, test.connects)
+			}
+			// A second attempt that a canceled context makes fails before its CONNECT,
+			// so only the log tells it was made.
+			if second := len(logged.lines("attempt=2")) > 0; second != (test.connects == 2) {
+				t.Fatalf("second attempt logged %t after %d CONNECTs", second, connects)
+			}
+			if skipped := len(logged.lines("retry skipped: deadline")) > 0; skipped != (test.name == "deadline_too_near") {
+				t.Fatalf("retry skipped for the deadline logged %t", skipped)
 			}
 		})
 	}
