@@ -652,7 +652,8 @@ func TestReloadMigrationSkipsSetAside(t *testing.T) {
 // echo and dials the upstream from the gateway, without the proxy and in the family of
 // expected_egress_ip only, and sends nothing on the upstream connection. A connection is
 // the exit's 200; a failed dial is tried once more, and a second failed dial is no
-// answer, marking health degraded and setting nothing aside; an IP that differs pauses the account and skips the dial.
+// answer, marking health degraded and setting nothing aside; an IP that differs pauses
+// the account and skips the dial.
 func TestDirectEgressCheck(t *testing.T) {
 	for _, test := range []struct {
 		name, expected, read string
