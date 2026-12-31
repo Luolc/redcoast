@@ -137,8 +137,10 @@ func (e *Egress) reach(ctx context.Context, a *account) int {
 		if attempt == 2 {
 			return 0
 		}
-		// A reload checks its accounts one after another under one deadline; a second
-		// attempt that may not finish before it only takes time from the accounts after.
+		// A reload checks its accounts one after another under one deadline. The second
+		// attempt is made only when the wait and a whole attempt end before it, so the
+		// retry itself never runs past it, though it still takes time from the accounts
+		// checked after.
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < e.ReachRetryDelay+egressTimeout {
 			log.Printf("egress: alias=%s CONNECT %s not asked again: retry skipped: deadline in %s", a.alias, e.upstream, time.Until(deadline).Round(time.Millisecond))
 			return 0
